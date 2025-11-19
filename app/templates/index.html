@@ -28,34 +28,225 @@
 <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
 <script>
     document.addEventListener('DOMContentLoaded', function() {
-        {% for camera in cameras %}
-        var video = document.getElementById('video_{{ loop.index }}');
-        var protocol = window.location.protocol === 'https:' ? 'https:' : 'http:';
-        var hlsUrl;
-        
-        // Check if we're accessing via IP:5001 or domain name
-        if (window.location.port === '5001') {
-            // If accessing via IP:5001, use port 8080 for HLS
-            hlsUrl = protocol + '//' + window.location.hostname + ':8080/hls/{{ camera.name }}.m3u8';
-        } else {
-            // For domain access (coochie.tjcooney.com), use the same hostname
-            hlsUrl = protocol + '//' + window.location.hostname + '/hls/{{ camera.name }}.m3u8';
+        // Stream manager for each camera with auto-reconnection
+        function StreamManager(videoElement, cameraName, cameraIndex) {
+            this.video = videoElement;
+            this.cameraName = cameraName;
+            this.cameraIndex = cameraIndex;
+            this.hls = null;
+            this.hlsUrl = null;
+            this.reconnectAttempts = 0;
+            this.maxReconnectAttempts = Infinity; // Keep trying forever
+            this.reconnectDelay = 2000; // Start with 2 second delay
+            this.maxReconnectDelay = 30000; // Max 30 seconds between attempts
+            this.lastVideoTime = 0;
+            this.stallCheckInterval = null;
+            this.isReconnecting = false;
+
+            // Build HLS URL
+            var protocol = window.location.protocol === 'https:' ? 'https:' : 'http:';
+            if (window.location.port === '5001') {
+                this.hlsUrl = protocol + '//' + window.location.hostname + ':8080/hls/' + cameraName + '.m3u8';
+            } else {
+                this.hlsUrl = protocol + '//' + window.location.hostname + '/hls/' + cameraName + '.m3u8';
+            }
+
+            this.init();
         }
 
-        if (Hls.isSupported()) {
-            var hls = new Hls();
-            hls.loadSource(hlsUrl);
-            hls.attachMedia(video);
-            hls.on(Hls.Events.MANIFEST_PARSED, function() {
-                video.play().catch(error => console.log('Playback failed:', error));
+        StreamManager.prototype.init = function() {
+            console.log('[' + this.cameraName + '] Initializing stream');
+
+            if (Hls.isSupported()) {
+                this.setupHls();
+            } else if (this.video.canPlayType('application/vnd.apple.mpegurl')) {
+                this.setupNativeHls();
+            } else {
+                console.error('[' + this.cameraName + '] HLS not supported');
+            }
+
+            // Monitor for stalled video
+            this.startStallMonitoring();
+        };
+
+        StreamManager.prototype.setupHls = function() {
+            var self = this;
+
+            // Clean up existing HLS instance
+            if (this.hls) {
+                this.hls.destroy();
+            }
+
+            // Create new HLS instance with recovery options
+            this.hls = new Hls({
+                enableWorker: true,
+                lowLatencyMode: true,
+                backBufferLength: 0,
+                maxBufferLength: 10,
+                maxMaxBufferLength: 20,
+                manifestLoadingTimeOut: 10000,
+                manifestLoadingMaxRetry: 3,
+                manifestLoadingRetryDelay: 1000,
+                levelLoadingTimeOut: 10000,
+                levelLoadingMaxRetry: 3,
+                fragLoadingTimeOut: 10000,
+                fragLoadingMaxRetry: 3
             });
-        } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-            video.src = hlsUrl;
-            video.addEventListener('loadedmetadata', function() {
-                video.play();
+
+            this.hls.loadSource(this.hlsUrl);
+            this.hls.attachMedia(this.video);
+
+            // Success handlers
+            this.hls.on(Hls.Events.MANIFEST_PARSED, function() {
+                console.log('[' + self.cameraName + '] Manifest parsed, starting playback');
+                self.video.play().catch(function(error) {
+                    console.log('[' + self.cameraName + '] Playback failed:', error);
+                });
+                self.reconnectAttempts = 0; // Reset on success
+                self.reconnectDelay = 2000; // Reset delay
+                self.isReconnecting = false;
             });
-        }
+
+            // Error handlers
+            this.hls.on(Hls.Events.ERROR, function(event, data) {
+                console.error('[' + self.cameraName + '] HLS error:', data.type, data.details);
+
+                if (data.fatal) {
+                    switch(data.type) {
+                        case Hls.ErrorTypes.NETWORK_ERROR:
+                            console.log('[' + self.cameraName + '] Fatal network error, attempting recovery');
+                            self.scheduleReconnect();
+                            break;
+                        case Hls.ErrorTypes.MEDIA_ERROR:
+                            console.log('[' + self.cameraName + '] Fatal media error, attempting recovery');
+                            self.hls.recoverMediaError();
+                            break;
+                        default:
+                            console.log('[' + self.cameraName + '] Fatal error, attempting full reconnect');
+                            self.scheduleReconnect();
+                            break;
+                    }
+                }
+            });
+
+            // Monitor for successful data loading
+            this.hls.on(Hls.Events.FRAG_LOADED, function() {
+                self.lastVideoTime = self.video.currentTime;
+            });
+        };
+
+        StreamManager.prototype.setupNativeHls = function() {
+            var self = this;
+            this.video.src = this.hlsUrl;
+
+            this.video.addEventListener('loadedmetadata', function() {
+                console.log('[' + self.cameraName + '] Native HLS loaded');
+                self.video.play();
+                self.reconnectAttempts = 0;
+                self.reconnectDelay = 2000;
+                self.isReconnecting = false;
+            });
+
+            this.video.addEventListener('error', function(e) {
+                console.error('[' + self.cameraName + '] Native HLS error:', e);
+                self.scheduleReconnect();
+            });
+        };
+
+        StreamManager.prototype.startStallMonitoring = function() {
+            var self = this;
+
+            // Check every 5 seconds if video is progressing
+            this.stallCheckInterval = setInterval(function() {
+                // Skip check if we're already reconnecting
+                if (self.isReconnecting) return;
+
+                var currentTime = self.video.currentTime;
+
+                // If video should be playing but time hasn't changed
+                if (!self.video.paused && currentTime === self.lastVideoTime && currentTime > 0) {
+                    console.warn('[' + self.cameraName + '] Video appears stalled, reconnecting');
+                    self.scheduleReconnect();
+                } else {
+                    self.lastVideoTime = currentTime;
+                }
+
+                // Also check if video is in a bad state (readyState too low)
+                if (self.video.readyState < 2 && !self.video.paused) {
+                    console.warn('[' + self.cameraName + '] Video readyState is low:', self.video.readyState);
+                    // Give it a bit more time before reconnecting
+                }
+            }, 5000);
+        };
+
+        StreamManager.prototype.scheduleReconnect = function() {
+            var self = this;
+
+            if (this.isReconnecting) {
+                console.log('[' + this.cameraName + '] Already reconnecting, skipping');
+                return;
+            }
+
+            this.isReconnecting = true;
+            this.reconnectAttempts++;
+
+            // Exponential backoff
+            var delay = Math.min(this.reconnectDelay * Math.pow(1.5, this.reconnectAttempts - 1), this.maxReconnectDelay);
+
+            console.log('[' + this.cameraName + '] Scheduling reconnect attempt #' + this.reconnectAttempts + ' in ' + (delay/1000) + 's');
+
+            setTimeout(function() {
+                console.log('[' + self.cameraName + '] Attempting reconnect #' + self.reconnectAttempts);
+                self.reconnect();
+            }, delay);
+        };
+
+        StreamManager.prototype.reconnect = function() {
+            console.log('[' + this.cameraName + '] Reconnecting...');
+
+            // Clean up
+            if (this.hls) {
+                this.hls.destroy();
+                this.hls = null;
+            }
+
+            // Reset video
+            this.video.src = '';
+            this.video.load();
+
+            // Reinitialize
+            if (Hls.isSupported()) {
+                this.setupHls();
+            } else if (this.video.canPlayType('application/vnd.apple.mpegurl')) {
+                this.setupNativeHls();
+            }
+        };
+
+        StreamManager.prototype.destroy = function() {
+            if (this.stallCheckInterval) {
+                clearInterval(this.stallCheckInterval);
+            }
+            if (this.hls) {
+                this.hls.destroy();
+            }
+        };
+
+        // Initialize stream managers for all cameras
+        var streamManagers = [];
+        {% for camera in cameras %}
+        (function() {
+            var video = document.getElementById('video_{{ loop.index }}');
+            var manager = new StreamManager(video, '{{ camera.name }}', {{ loop.index }});
+            streamManagers.push(manager);
+        })();
         {% endfor %}
+
+        // Cleanup on page unload
+        window.addEventListener('beforeunload', function() {
+            streamManagers.forEach(function(manager) {
+                manager.destroy();
+            });
+        });
     });
 </script>
 {% endblock %}
